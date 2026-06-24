@@ -1,0 +1,203 @@
+// Prisma schema — translated from schema.sql (MVP).
+// All ids are UUID, all timestamps are timestamptz (UTC).
+// Hierarchy is a tree: one manager per employee, enforced by @unique on
+// subordinateId in ManagementEdge. Drop that unique later -> multiple managers,
+// no schema change.
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [pgcrypto]
+}
+
+// ---------- enums ----------
+enum UserRole {
+  super_admin
+  admin
+  standard
+}
+
+enum TaskStatus {
+  open
+  in_progress
+  taken
+  completed
+  hidden
+  cancelled
+}
+
+enum TaskPriority {
+  low
+  medium
+  high
+}
+
+enum RequestStatus {
+  pending
+  approved
+  rejected
+}
+
+enum TransferStatus {
+  pending
+  accepted
+  rejected
+}
+
+// ---------- users ----------
+model User {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  username     String   @unique
+  passwordHash String   @map("password_hash")
+  fullName     String   @map("full_name")
+  jobTitle     String?  @map("job_title")
+  role         UserRole @default(standard)
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  managedEdges      ManagementEdge[] @relation("ManagerEdges")
+  subordinateEdge   ManagementEdge?  @relation("SubordinateEdge")
+  createdTasks      Task[]           @relation("TaskCreator")
+  assignedTasks     Task[]           @relation("TaskAssignee")
+  comments          Comment[]
+  requestedAssigns  AssignmentRequest[] @relation("AssignRequester")
+  targetedAssigns   AssignmentRequest[] @relation("AssignTarget")
+  approvedAssigns   AssignmentRequest[] @relation("AssignApprover")
+  transfersFrom     TaskTransferRequest[] @relation("TransferFrom")
+  transfersTo       TaskTransferRequest[] @relation("TransferTo")
+  auditEntries      AuditLog[]
+
+  @@map("users")
+}
+
+// ---------- management_edges (the hierarchy) ----------
+model ManagementEdge {
+  managerId     String   @map("manager_id") @db.Uuid
+  subordinateId String   @map("subordinate_id") @db.Uuid
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  manager     User @relation("ManagerEdges", fields: [managerId], references: [id], onDelete: Cascade)
+  subordinate User @relation("SubordinateEdge", fields: [subordinateId], references: [id], onDelete: Cascade)
+
+  @@id([managerId, subordinateId])
+  @@unique([subordinateId], map: "uq_one_manager_per_subordinate") // drop for multi-manager
+  @@index([managerId], map: "idx_edges_manager")
+  @@index([subordinateId], map: "idx_edges_subordinate")
+  @@map("management_edges")
+}
+
+// ---------- tasks ----------
+model Task {
+  id          String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  title       String
+  description String?
+  creatorId   String       @map("creator_id") @db.Uuid
+  assigneeId  String       @map("assignee_id") @db.Uuid
+  status      TaskStatus   @default(open)
+  priority    TaskPriority @default(medium)
+  dueDate     DateTime?    @map("due_date") @db.Date
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  creator       User                @relation("TaskCreator", fields: [creatorId], references: [id])
+  assignee      User                @relation("TaskAssignee", fields: [assigneeId], references: [id])
+  comments      Comment[]
+  transferItems TaskTransferItem[]
+  assignmentRequests AssignmentRequest[]
+
+  @@index([assigneeId], map: "idx_tasks_assignee")
+  @@index([creatorId], map: "idx_tasks_creator")
+  @@index([status], map: "idx_tasks_status")
+  @@map("tasks")
+}
+
+// ---------- comments ----------
+model Comment {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  taskId    String   @map("task_id") @db.Uuid
+  authorId  String   @map("author_id") @db.Uuid
+  body      String
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  task   Task @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  author User @relation(fields: [authorId], references: [id])
+
+  @@index([taskId], map: "idx_comments_task")
+  @@map("comments")
+}
+
+// ---------- assignment_requests (indirect assignment) ----------
+model AssignmentRequest {
+  id            String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  requesterId   String        @map("requester_id") @db.Uuid
+  targetUserId  String        @map("target_user_id") @db.Uuid
+  approverId    String?       @map("approver_id") @db.Uuid
+  title         String
+  description   String?
+  priority      TaskPriority  @default(medium)
+  dueDate       DateTime?     @map("due_date") @db.Date
+  status        RequestStatus @default(pending)
+  createdTaskId String?       @map("created_task_id") @db.Uuid
+  createdAt     DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  resolvedAt    DateTime?     @map("resolved_at") @db.Timestamptz(6)
+
+  requester   User  @relation("AssignRequester", fields: [requesterId], references: [id])
+  targetUser  User  @relation("AssignTarget", fields: [targetUserId], references: [id])
+  approver    User? @relation("AssignApprover", fields: [approverId], references: [id])
+  createdTask Task? @relation(fields: [createdTaskId], references: [id])
+
+  @@index([targetUserId], map: "idx_assignreq_target")
+  @@index([status], map: "idx_assignreq_status")
+  @@map("assignment_requests")
+}
+
+// ---------- task transfers (selected tasks) ----------
+model TaskTransferRequest {
+  id         String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  fromUserId String         @map("from_user_id") @db.Uuid
+  toUserId   String         @map("to_user_id") @db.Uuid
+  status     TransferStatus @default(pending)
+  createdAt  DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  resolvedAt DateTime?      @map("resolved_at") @db.Timestamptz(6)
+
+  fromUser User               @relation("TransferFrom", fields: [fromUserId], references: [id])
+  toUser   User               @relation("TransferTo", fields: [toUserId], references: [id])
+  items    TaskTransferItem[]
+
+  @@map("task_transfer_requests")
+}
+
+model TaskTransferItem {
+  transferId String @map("transfer_id") @db.Uuid
+  taskId     String @map("task_id") @db.Uuid
+
+  transfer TaskTransferRequest @relation(fields: [transferId], references: [id], onDelete: Cascade)
+  task     Task                @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@id([transferId, taskId])
+  @@map("task_transfer_items")
+}
+
+// ---------- audit_log (append-only) ----------
+model AuditLog {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  actorId    String?  @map("actor_id") @db.Uuid
+  action     String
+  entityType String   @map("entity_type")
+  entityId   String?  @map("entity_id") @db.Uuid
+  details    Json?
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  actor User? @relation(fields: [actorId], references: [id])
+
+  @@index([entityType, entityId], map: "idx_audit_entity")
+  @@index([actorId], map: "idx_audit_actor")
+  @@index([createdAt], map: "idx_audit_time")
+  @@map("audit_log")
+}

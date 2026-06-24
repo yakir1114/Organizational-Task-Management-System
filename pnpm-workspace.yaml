@@ -1,0 +1,11 @@
+packages:
+  - 'packages/*'
+  - 'apps/*'
+
+# pnpm 11 blocks dependency build/postinstall scripts by default.
+# Prisma & Nest need theirs to run (engine download, etc.).
+allowBuilds:
+  '@nestjs/core': true
+  '@prisma/client': true
+  '@prisma/engines': true
+  prisma: true
